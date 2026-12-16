@@ -1,0 +1,135 @@
+#!/bin/bash
+
+usage() {
+cat <<EOF
+Usage: $0 [-h] [-f] [-t] [-w wait] <host> [kernel]
+
+This script is intended to partially automate the update process of firmware
+and kernel updates of a ceph host.
+It requires that all pools are in a clean state.
+
+host      The host to update.
+kernel    The expected kernel version after the reboot (must match uname -r).
+
+Options:
+
+    -h    Shows this message.
+    -f    Disable user trigger before entering maintenance mode.
+    -t    Force run if script hasn't been fully tested.
+    -w    Wait time before trying to reconnect to host after reboot (10m).
+    -x    Disable noop which is on by default.
+
+EOF
+}
+
+noop=echo
+waittime=600
+fwinput=true
+testing=true
+while getopts "hftw:x" opt; do
+	case $opt in
+		h)
+		   	usage
+			exit 0
+			;;
+		f)
+			fwinput=false
+			;;
+		t)
+			testing=false
+			;;
+		w)
+			waittime=$OPTARG
+			[[ $waittime =~ ^[1-9][0-9]*$ ]] || { echo "invalid value ($waittime) for -w parameter specified, must be positive number" >&2; exit 1; }
+			;;
+		x)
+			noop=
+			;;
+		*)
+			echo "invalid option ($opt) specified" >&2
+			exit 1
+		       	;;
+	esac
+done
+shift $(($OPTIND-1))
+if $testing; then
+	cat <<-EOF >&2
+	This script contains code that's not fully tested.
+	If you know what you're doing or want to risk it,
+	re-run with the -t option to force the run.
+	EOF
+	exit 1
+fi
+host=$1
+[ -z "$host" ] && { echo "missing host parameter" >&2; exit 1; }
+need_kernel=${2:-`uname -r`}
+dnf list kernel | awk '$2 ~ /^[0-9]+\./{print $2}' | grep -q "^${need_kernel%%.x86_64}$" || { echo "required kernel ${need_kernel%%.x86_64} does not seem to be available" >&2; exit 1; }
+ceph orch host ls | egrep -q "^$host\s+" || { echo "host $host does not exist in ceph" >&2; exit 1; }
+fsid=`ceph fsid`
+
+ceph orch host ok-to-stop $host || { echo "not ok to stop host $host, aborting" >&2; exit 2; }
+pools_ok() {
+	local delay=${1:-60}
+	echo "checking pools and waiting until clean"
+	# TODO is it worth to check for slow ops ?
+	while [ `ceph pg dump_pools_json 2>/dev/null | jq -r '[.pool_stats[].stat_sum | [.num_objects_missing_on_primary,.num_objects_missing,.num_objects_degraded,.num_objects_misplaced,.num_objects_unfound] | add] | add'` != "0" ]; do sleep $delay; done
+}
+
+host_kernel_ok() {
+	local k
+	echo "waiting for host to get back up and getting host kernel"
+	while ! k=`ssh -o ConnectTimeout=1 $host 'uname -r'` 2>/dev/null; do sleep 60; done
+	[ "$k" = "$need_kernel" ]
+	return $?
+}
+
+#get_peering() {
+#	ceph -f json pg dump_stuck 2>/dev/null | jq -r '.stuck_pg_stats[] | select(.state == "peering") | [.up_primary, .acting_primary] | join(" ")'
+#}
+
+get_peering_blocked() {
+	ceph -f json pg dump_stuck 2>/dev/null | jq -r '[.stuck_pg_stats[] | select(.state == "peering") | .blocked_by[]] | unique[]'
+}
+
+if $fwinput; then
+	$noop pools_ok
+	cat <<-EOF
+	Please initiate required firmware updates now.
+	Enter YES and press enter when they are all ready to be installed, ie all states are
+	either "Scheduled" or "Completed, Server Reboot Pending"
+	EOF
+	while true; do
+		read -p "type YES to continue: " ok
+		[ "$ok" = "YES" ] && break
+	done
+fi
+$noop pools_ok
+$noop ssh $host dnf update -y --nobest || { echo "dnf update failed on host $host"; exit 3; }
+echo "entering maintenance mode for host $host"
+$noop ceph orch host maintenance enter $host || { echo "unable to enter host maintenance on host $host"; exit 4; }
+echo "waiting for all ceph services to shut down on host"
+echo "while [ \`systemctl show --no-pager --value --property="Wants" ceph-${fsid}.target | xargs -n1 systemctl is-active | egrep -v '(inactive|failed)' | wc -l\` -gt 0 ]; do sleep 1; done" | $noop ssh $host
+echo "rebooting host"
+$noop ssh $host "shutdown -r now"
+echo "waiting for $((waittime/60)) minutes before starting to check if host is back up"
+$noop sleep $waittime
+host_kernel_ok || { echo "wrong kernel on host, need $need_kernel"; exit 5; }
+$noop ceph orch host maintenance exit $host
+$noop pools_ok 30
+echo "checking for pgs stuck in peering state and restarting affected OSDs (by setting them to down)"
+get_peering_blocked | while read blocked; do
+	host=`ceph osd find $blocked | jq -r '.host'`
+	$noop pools_ok 5
+	echo "osd $blocked on host $host is blocking peering, marking it as down"
+	$noop ceph osd down $blocked
+done
+#echo "checking for pgs stuck in peering state and restart affected primary OSDs (one at a time and only if pools are clean)"
+#get_peering | while read up act; do
+#	[ "$up" != "$act" ] && { echo "ignoring pg in peering state with different primary OSDs: up = $up, acting = $act" >&2; continue; }
+#	host=`ceph osd find $up | jq -r '.host'`
+#	service=ceph-${fsid}@osd.$up.service
+#	$noop pools_ok 5
+#	echo "osd $up stuck in peering, restarting $service on host $host"
+#	$noop ssh -n $host systemctl restart $service
+#done
+exit 0
