@@ -67,12 +67,15 @@ dnf list kernel | awk '$2 ~ /^[0-9]+\./{print $2}' | grep -q "^${need_kernel%%.x
 ceph orch host ls | egrep -q "^$host\s+" || { echo "host $host does not exist in ceph" >&2; exit 1; }
 fsid=`ceph fsid`
 
-ceph orch host ok-to-stop $host || { echo "not ok to stop host $host, aborting" >&2; exit 2; }
 pools_ok() {
+	[ `ceph pg dump_pools_json 2>/dev/null | jq -r '[.pool_stats[].stat_sum | [.num_objects_missing_on_primary,.num_objects_missing,.num_objects_degraded,.num_objects_misplaced,.num_objects_unfound] | add] | add'` = "0" ]
+}
+
+pools_ok_wait() {
 	local delay=${1:-60}
 	echo "checking pools and waiting until clean"
 	# TODO is it worth to check for slow ops ?
-	while [ `ceph pg dump_pools_json 2>/dev/null | jq -r '[.pool_stats[].stat_sum | [.num_objects_missing_on_primary,.num_objects_missing,.num_objects_degraded,.num_objects_misplaced,.num_objects_unfound] | add] | add'` != "0" ]; do sleep $delay; done
+	while ! pools_ok; do sleep $delay; done
 }
 
 host_kernel_ok() {
@@ -87,12 +90,37 @@ host_kernel_ok() {
 #	ceph -f json pg dump_stuck 2>/dev/null | jq -r '.stuck_pg_stats[] | select(.state == "peering") | [.up_primary, .acting_primary] | join(" ")'
 #}
 
+get_activating_degraded() {
+	# blocked_by seems to contain OSDs that are not even part of the PG, so need to resort to restart the primary to get it out of that state
+	ceph -f json pg dump_stuck 2>/dev/null | jq -r '.stuck_pg_stats[] | select(.state == "activating+degraded") | [.up_primary, .acting_primary] | join(" ")'
+}
+
 get_peering_blocked() {
 	ceph -f json pg dump_stuck 2>/dev/null | jq -r '[.stuck_pg_stats[] | select(.state == "peering") | .blocked_by[]] | unique[]'
 }
 
+pools_ok_or_fix_wait() {
+	# TODO only handle activating+degraded if it is the only state left (in addition to peering which is handled later) to avoid downing OSDs too early
+	# the 5m timeout seems to be sufficient to protect from this so far, but might not be under all conditions
+	local delay=${1:-60} timeout=300
+	echo "checking pools, fixing potential blocks, and waiting until clean"
+	while ! pools_ok; do
+		if [ $timeout -le 0 ]; then
+			# check and fix any PGs stuck in activating+degraded state if they don't clear by themselves
+			get_activating_degraded | while read up act; do
+				[ "$up" != "$act" ] && { echo "ignoring pg in activating+degraded state with different primary OSDs: up = $up, acting = $act" >&2; continue; }
+				echo "pg stuck in activating+degraded state, marking primary osd $up as down"
+				$noop ceph osd down $up
+			done
+			timeout=300
+		fi
+		timeout=$((timeout-delay))
+		sleep $delay
+	done
+}
+
 if $fwinput; then
-	$noop pools_ok
+	$noop pools_ok_wait
 	cat <<-EOF
 	Please initiate required firmware updates now.
 	Enter YES and press enter when they are all ready to be installed, ie all states are
@@ -103,8 +131,10 @@ if $fwinput; then
 		[ "$ok" = "YES" ] && break
 	done
 fi
-$noop pools_ok
+$noop pools_ok_wait
+ceph orch host ok-to-stop $host || { echo "not ok to stop host $host, aborting" >&2; exit 2; }
 $noop ssh $host dnf update -y --nobest || { echo "dnf update failed on host $host"; exit 3; }
+$noop pools_ok_wait
 echo "entering maintenance mode for host $host"
 $noop ceph orch host maintenance enter $host || { echo "unable to enter host maintenance on host $host"; exit 4; }
 echo "waiting for all ceph services to shut down on host"
@@ -115,20 +145,21 @@ echo "waiting for $((waittime/60)) minutes before starting to check if host is b
 $noop sleep $waittime
 host_kernel_ok || { echo "wrong kernel on host, need $need_kernel"; exit 5; }
 $noop ceph orch host maintenance exit $host
-$noop pools_ok 30
+$noop pools_ok_wait 30
 echo "checking for pgs stuck in peering state and restarting affected OSDs (by setting them to down)"
 get_peering_blocked | while read blocked; do
 	host=`ceph osd find $blocked | jq -r '.host'`
-	$noop pools_ok 5
+	$noop pools_ok_or_fix_wait 5
 	echo "osd $blocked on host $host is blocking peering, marking it as down"
 	$noop ceph osd down $blocked
+	$noop sleep 1
 done
 #echo "checking for pgs stuck in peering state and restart affected primary OSDs (one at a time and only if pools are clean)"
 #get_peering | while read up act; do
 #	[ "$up" != "$act" ] && { echo "ignoring pg in peering state with different primary OSDs: up = $up, acting = $act" >&2; continue; }
 #	host=`ceph osd find $up | jq -r '.host'`
 #	service=ceph-${fsid}@osd.$up.service
-#	$noop pools_ok 5
+#	$noop pools_ok_wait 5
 #	echo "osd $up stuck in peering, restarting $service on host $host"
 #	$noop ssh -n $host systemctl restart $service
 #done
